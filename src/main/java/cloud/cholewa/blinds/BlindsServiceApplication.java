@@ -4,6 +4,7 @@ import cloud.cholewa.blinds.config.EatonProperties;
 import cloud.cholewa.blinds.config.InternalServiceProperties;
 import cloud.cholewa.blinds.config.LocationProperties;
 import cloud.cholewa.blinds.config.MonitorProperties;
+import cloud.cholewa.blinds.config.MotorProperties;
 import cloud.cholewa.blinds.config.NotificationConnectionProperties;
 import cloud.cholewa.blinds.config.WindowProperties;
 import org.springframework.boot.SpringApplication;
@@ -17,7 +18,8 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
     LocationProperties.class,
     EatonProperties.class,
     WindowProperties.class,
-    MonitorProperties.class
+    MonitorProperties.class,
+    MotorProperties.class
 })
 public class BlindsServiceApplication {
 

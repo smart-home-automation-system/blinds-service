@@ -103,6 +103,18 @@ class BlindStatePollTest {
         verify(tracker, never()).reachability(any(), eq(false), any());
     }
 
+    //HAS-615: the read of the motor check stores what it reads, the position as it comes, and answers the status
+    @Test
+    void should_answer_what_a_roller_said_and_store_it() {
+        final RollerStatus moving = roller("open", 30);
+        when(gen1.status("10.0.0.88")).thenReturn(Mono.just(gen1Status(moving)));
+        when(tracker.observe(any(), any())).thenReturn(Mono.error(new IllegalStateException("no connection")));
+
+        poll.readRoller(BEDROOM).as(StepVerifier::create).expectNext(moving).verifyComplete();
+
+        verify(tracker).observe(BEDROOM, new BlindReading(BlindState.OPENING, 30, null, null));
+    }
+
     @Test
     void should_reconcile_every_gen2_cover() {
         final CoverStatus cover = new CoverStatus();

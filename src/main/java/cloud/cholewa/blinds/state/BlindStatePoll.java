@@ -84,6 +84,14 @@ public class BlindStatePoll {
     //the reading is applied apart from the read: a failed write of the state is not a device that
     //did not answer. Also the read right after a Gen1 roller reported a stop (BlindsQueryService)
     public Mono<Void> readGen1(final Blind blind) {
+        return readRoller(blind).then();
+    }
+
+    /**
+     * Reads the status of a Gen1 roller and applies it as {@link #readGen1} does; answers what the roller
+     * said, for the check of its motor (HAS-615).
+     */
+    public Mono<RollerStatus> readRoller(final Blind blind) {
         final BlindBinding.ShellyGen1 roller = (BlindBinding.ShellyGen1) blind.binding();
 
         return shellyGen1Client.status(roller.address())
@@ -94,7 +102,12 @@ public class BlindStatePoll {
                 }
                 return Mono.just(rollers.get(roller.channel()));
             })
-            .flatMap(status -> apply(blind, BlindReadings.ofRoller(status).orElse(null), status.getState()));
+            .flatMap(status -> applied(blind, status));
+    }
+
+    //the status as it came, once it was applied
+    private Mono<RollerStatus> applied(final Blind blind, final RollerStatus status) {
+        return apply(blind, BlindReadings.ofRoller(status).orElse(null), status.getState()).thenReturn(status);
     }
 
     Mono<Void> readGen2(final Blind blind) {

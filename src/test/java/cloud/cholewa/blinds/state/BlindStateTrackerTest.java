@@ -10,6 +10,7 @@ import cloud.cholewa.blinds.model.BlindStatus;
 import cloud.cholewa.blinds.model.CommandSource;
 import cloud.cholewa.blinds.model.CommandTarget;
 import cloud.cholewa.blinds.model.Direction;
+import cloud.cholewa.blinds.model.MotorVerdict;
 import cloud.cholewa.blinds.state.BlindStateTracker.IssuedCommand;
 import cloud.cholewa.home.model.BlindsPlacement;
 import cloud.cholewa.home.model.RoomName;
@@ -616,6 +617,150 @@ class BlindStateTrackerTest {
         assertThat(tracker.lastCommandConfirmed(53)).isTrue();
         //still within the two minutes a command is attributed for
         tracker.status(53).map(BlindStatus::source).as(StepVerifier::create).expectNext("dashboard").verifyComplete();
+    }
+
+    // ---- the motor of a Gen1 roller (HAS-615)
+
+    //the open action of a roller that answers a command is left to the motor check, not taken for its answer
+    @Test
+    void should_leave_a_command_a_gen1_start_answers_to_the_motor_check() {
+        tracker.observe(ROLLER, reading(BlindState.CLOSED, 0, null)).as(StepVerifier::create).verifyComplete();
+        final IssuedCommand issued = tracker.commanded(ROLLER, CommandSource.SCHEDULE, CommandTarget.move(Direction.OPEN));
+
+        tracker.observeStart(ROLLER, BlindReadings.ofGen1Action(Gen1Action.OPEN))
+            .as(StepVerifier::create).expectNext(issued).verifyComplete();
+
+        assertThat(tracker.lastCommandConfirmed(52)).isNull();
+        assertThat(tracker.unconfirmed(ROLLER, issued)).isEqualTo(BlindStateTracker.Unconfirmed.NONE);
+        tracker.status(52).map(BlindStatus::state).as(StepVerifier::create).expectNext(BlindState.OPENING).verifyComplete();
+    }
+
+    //a wall button: no command of the service, nothing to judge
+    @Test
+    void should_check_no_motor_of_a_move_no_command_started() {
+        tracker.observe(ROLLER, reading(BlindState.CLOSED, 0, null)).as(StepVerifier::create).verifyComplete();
+
+        tracker.observeStart(ROLLER, BlindReadings.ofGen1Action(Gen1Action.OPEN)).as(StepVerifier::create).verifyComplete();
+    }
+
+    @Test
+    void should_check_no_motor_of_a_command_that_waits_for_nothing() {
+        tracker.observe(ROLLER, reading(BlindState.OPEN, 100, null)).as(StepVerifier::create).verifyComplete();
+        tracker.commanded(ROLLER, CommandSource.SCHEDULE, CommandTarget.move(Direction.OPEN));
+
+        tracker.observeStart(ROLLER, BlindReadings.ofGen1Action(Gen1Action.OPEN)).as(StepVerifier::create).verifyComplete();
+    }
+
+    //a start of a Gen2+ cover publishes its power apart - out of scope, confirmed as before
+    @Test
+    void should_confirm_a_gen2_start_at_once() {
+        tracker.observe(DOOR, reading(BlindState.CLOSED, 0, null)).as(StepVerifier::create).verifyComplete();
+        tracker.commanded(DOOR, CommandSource.SCHEDULE, CommandTarget.move(Direction.OPEN));
+
+        tracker.observeStart(DOOR, reading(BlindState.OPENING, 5, null)).as(StepVerifier::create).verifyComplete();
+
+        assertThat(tracker.lastCommandConfirmed(53)).isTrue();
+    }
+
+    @Test
+    void should_confirm_a_command_whose_motor_worked_or_was_not_judged() {
+        final IssuedCommand worked = startedRoller(CommandTarget.move(Direction.OPEN));
+        assertThat(tracker.motorChecked(ROLLER, worked, MotorVerdict.WORKED)).isEqualTo(BlindStateTracker.Unconfirmed.NONE);
+        assertThat(tracker.lastCommandConfirmed(52)).isTrue();
+
+        clock.move(Duration.ofMinutes(5));
+        final IssuedCommand notJudged = startedRoller(CommandTarget.position(30));
+        assertThat(tracker.motorChecked(ROLLER, notJudged, MotorVerdict.NOT_JUDGED)).isEqualTo(BlindStateTracker.Unconfirmed.NONE);
+        assertThat(tracker.lastCommandConfirmed(52)).isTrue();
+    }
+
+    //2026-12-15: blind 82 reported its morning move and never moved - the rest that ended it 25 s later
+    //is no proof of a motor that works (the owner, 2026-12-15)
+    @Test
+    void should_leave_a_command_whose_motor_did_not_work_unconfirmed_through_the_end_of_its_move() {
+        final IssuedCommand issued = startedRoller(CommandTarget.move(Direction.OPEN));
+
+        assertThat(tracker.motorChecked(ROLLER, issued, MotorVerdict.NOT_WORKED))
+            .isEqualTo(new BlindStateTracker.Unconfirmed(1, false));
+        assertThat(tracker.lastCommandConfirmed(52)).isFalse();
+
+        clock.move(Duration.ofSeconds(25));
+        tracker.observe(ROLLER, BlindReadings.ofGen1Action(Gen1Action.STOP)).as(StepVerifier::create).verifyComplete();
+        tracker.observe(ROLLER, reading(BlindState.OPEN, 100, null)).as(StepVerifier::create).verifyComplete();
+
+        assertThat(tracker.lastCommandConfirmed(52)).isFalse();
+        //the position the roller reports is stored as it comes
+        tracker.status(52).map(BlindStatus::position).as(StepVerifier::create).expectNext(100).verifyComplete();
+    }
+
+    //the next command whose motor does not work belongs to the same run: one alert a run
+    @Test
+    void should_count_the_next_command_whose_motor_did_not_work_in_the_same_run() {
+        tracker.motorChecked(ROLLER, startedRoller(CommandTarget.move(Direction.CLOSE)), MotorVerdict.NOT_WORKED);
+        tracker.unconfirmedAnnounced(ROLLER);
+        tracker.observe(ROLLER, BlindReadings.ofGen1Action(Gen1Action.STOP)).as(StepVerifier::create).verifyComplete();
+        clock.move(Duration.ofMinutes(5));
+
+        final IssuedCommand next = tracker.commanded(ROLLER, CommandSource.DASHBOARD, CommandTarget.move(Direction.OPEN));
+        tracker.observeStart(ROLLER, BlindReadings.ofGen1Action(Gen1Action.OPEN)).as(StepVerifier::create).expectNext(next).verifyComplete();
+
+        assertThat(tracker.lastCommandConfirmed(52)).isFalse();
+        assertThat(tracker.motorChecked(ROLLER, next, MotorVerdict.NOT_WORKED)).isEqualTo(new BlindStateTracker.Unconfirmed(2, true));
+    }
+
+    //a command whose motor works, or a move no command started (a button), ends the run
+    @Test
+    void should_end_a_run_of_a_motor_that_did_not_work_by_a_move_of_a_button() {
+        tracker.motorChecked(ROLLER, startedRoller(CommandTarget.move(Direction.CLOSE)), MotorVerdict.NOT_WORKED);
+        tracker.observe(ROLLER, BlindReadings.ofGen1Action(Gen1Action.STOP)).as(StepVerifier::create).verifyComplete();
+        clock.move(Duration.ofMinutes(5));
+
+        tracker.observeStart(ROLLER, BlindReadings.ofGen1Action(Gen1Action.OPEN)).as(StepVerifier::create).verifyComplete();
+
+        assertThat(tracker.lastCommandConfirmed(52)).isTrue();
+    }
+
+    //a newer command takes the check over: the verdict of the older one decides nothing
+    @Test
+    void should_ignore_the_motor_verdict_of_a_replaced_command() {
+        final IssuedCommand older = startedRoller(CommandTarget.move(Direction.OPEN));
+        tracker.commanded(ROLLER, CommandSource.DASHBOARD, CommandTarget.halt());
+
+        assertThat(tracker.motorChecked(ROLLER, older, MotorVerdict.NOT_WORKED)).isEqualTo(BlindStateTracker.Unconfirmed.NONE);
+        assertThat(tracker.lastCommandConfirmed(52)).isNull();
+    }
+
+    //the call of the roller cancelled before its check was scheduled: the end of the window takes it as not judged
+    @Test
+    void should_confirm_a_command_whose_motor_check_never_came_back_at_the_end_of_its_window() {
+        final IssuedCommand issued = startedRoller(CommandTarget.move(Direction.OPEN));
+        clock.move(BlindStateTracker.COMMAND_WINDOW);
+
+        assertThat(tracker.unconfirmed(ROLLER, issued)).isEqualTo(BlindStateTracker.Unconfirmed.NONE);
+        assertThat(tracker.lastCommandConfirmed(52)).isTrue();
+        assertThat(tracker.motorChecked(ROLLER, issued, MotorVerdict.NOT_WORKED)).isEqualTo(BlindStateTracker.Unconfirmed.NONE);
+    }
+
+    @Test
+    void should_store_the_start_and_check_its_motor_when_its_row_could_not_be_written() {
+        tracker.observe(ROLLER, reading(BlindState.CLOSED, 0, null)).as(StepVerifier::create).verifyComplete();
+        final IssuedCommand issued = tracker.commanded(ROLLER, CommandSource.SCHEDULE, CommandTarget.move(Direction.OPEN));
+        doReturn(Mono.error(new IllegalStateException("database away"))).when(repository).save(any());
+
+        tracker.observeStart(ROLLER, BlindReadings.ofGen1Action(Gen1Action.OPEN))
+            .as(StepVerifier::create).expectNext(issued).verifyComplete();
+    }
+
+    //a roller at the other end sent somewhere and reporting the start of its move
+    private IssuedCommand startedRoller(final CommandTarget target) {
+        final boolean close = target.direction() == Direction.CLOSE;
+        tracker.observe(ROLLER, close ? reading(BlindState.OPEN, 100, null) : reading(BlindState.CLOSED, 0, null))
+            .as(StepVerifier::create).verifyComplete();
+        final IssuedCommand issued = tracker.commanded(ROLLER, CommandSource.SCHEDULE, target);
+        tracker.observeStart(ROLLER, BlindReadings.ofGen1Action(
+                close ? Gen1Action.CLOSE : Gen1Action.OPEN))
+            .as(StepVerifier::create).expectNext(issued).verifyComplete();
+        return issued;
     }
 
     // ---- reachability

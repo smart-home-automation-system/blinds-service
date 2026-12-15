@@ -5,12 +5,15 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import cloud.cholewa.blinds.config.EatonProperties;
+import cloud.cholewa.blinds.config.MotorProperties;
 import cloud.cholewa.blinds.driver.EatonDriver;
 import cloud.cholewa.blinds.model.Blind;
 import cloud.cholewa.blinds.model.BlindBinding;
 import cloud.cholewa.blinds.model.BlindStatus;
 import cloud.cholewa.blinds.model.CommandTarget;
 import cloud.cholewa.blinds.model.Direction;
+import cloud.cholewa.blinds.model.MotorVerdict;
+import cloud.cholewa.blinds.state.BlindStatePoll;
 import cloud.cholewa.blinds.state.BlindStateTracker;
 import cloud.cholewa.blinds.state.BlindStateTracker.IssuedCommand;
 import cloud.cholewa.blinds.state.BlindStateTracker.Unconfirmed;
@@ -18,6 +21,7 @@ import cloud.cholewa.commons.notification.NotificationPublisher;
 import cloud.cholewa.home.model.BlindsPlacement;
 import cloud.cholewa.home.model.RoomName;
 import cloud.cholewa.home.model.SmartVendor;
+import cloud.cholewa.shelly.model.RollerStatus;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -39,6 +43,9 @@ class MoveConfirmationTest {
 
     private static final Duration CONFIRM_AFTER = Duration.ofSeconds(5);
     private static final Duration GEN2_WINDOW = Duration.ofSeconds(60);
+    private static final Duration CHECK_AFTER = Duration.ofSeconds(3);
+    private static final Blind BEDROOM = new Blind(82, "Bedroom window main", RoomName.BEDROOM, SmartVendor.SHELLY,
+        new BlindBinding.ShellyGen1("10.0.0.88", 0), BlindsPlacement.EXTERNAL, true);
     private static final Blind KITCHEN = new Blind(9, "Kitchen", RoomName.KITCHEN, SmartVendor.EATON,
         new BlindBinding.Eaton(9), BlindsPlacement.EXTERNAL, false);
     private static final Blind DOOR = new Blind(53, "Office door", RoomName.OFFICE, SmartVendor.SHELLY,
@@ -49,8 +56,10 @@ class MoveConfirmationTest {
     private final NotificationPublisher publisher = mock(NotificationPublisher.class);
     private final IssuedCommand eatonClose = mock(IssuedCommand.class);
     private final IssuedCommand coverOpen = mock(IssuedCommand.class);
-    private final MoveConfirmation confirmation =
-        new MoveConfirmation(tracker, driver, new EatonProperties(CONFIRM_AFTER), publisher);
+    private final BlindStatePoll poll = mock(BlindStatePoll.class);
+    private final IssuedCommand rollerOpen = mock(IssuedCommand.class);
+    private final MoveConfirmation confirmation = new MoveConfirmation(tracker, driver, new EatonProperties(CONFIRM_AFTER),
+        publisher, poll, new MotorProperties(CHECK_AFTER, 50.0));
     private final ListAppender<ILoggingEvent> log = new ListAppender<>();
 
     @BeforeEach
@@ -73,6 +82,11 @@ class MoveConfirmationTest {
         when(coverOpen.window()).thenReturn(GEN2_WINDOW);
         when(coverOpen.target()).thenReturn(CommandTarget.move(Direction.OPEN));
         when(coverOpen.source()).thenReturn("schedule");
+
+        when(rollerOpen.target()).thenReturn(CommandTarget.move(Direction.OPEN));
+        when(rollerOpen.source()).thenReturn("schedule");
+        when(tracker.status(82)).thenReturn(Mono.just(BlindStatus.unknown().withReachable(true)));
+        when(tracker.motorChecked(any(), any(), any())).thenReturn(Unconfirmed.NONE);
     }
 
     @AfterEach
@@ -222,11 +236,111 @@ class MoveConfirmationTest {
         verify(tracker, never()).unconfirmed(any(), any());
     }
 
+    // ---- the motor of a Gen1 roller (HAS-615)
+
+    //blind 82 on 2026-12-15 08:00:28: moving to open, at 30, its motor drawing 21.8 W
+    @Test
+    void should_leave_the_command_unconfirmed_and_alert_when_the_motor_did_not_work() {
+        when(poll.readRoller(BEDROOM)).thenReturn(Mono.just(roller("open", 21.8, 30)));
+        when(tracker.motorChecked(BEDROOM, rollerOpen, MotorVerdict.NOT_WORKED)).thenReturn(new Unconfirmed(1, false));
+
+        StepVerifier.withVirtualTime(() -> confirmation.motor(BEDROOM, rollerOpen))
+            .thenAwait(CHECK_AFTER.minusMillis(1))
+            .then(() -> verify(poll, never()).readRoller(any()))
+            .thenAwait(Duration.ofMillis(1))
+            .verifyComplete();
+
+        assertThat(log.list).filteredOn(event -> event.getLevel() == Level.WARN)
+            .extracting(ILoggingEvent::getFormattedMessage)
+            .containsExactly("Blind 82 (Bedroom window main) reported a move on open by schedule with its motor drawing 21.8 W, "
+                + "below 50.0 W: the motor did not work, the command unconfirmed (1 in a row), the position kept as the roller reports it");
+        verify(publisher).publishAlert("The blind Bedroom window main (bedroom, 82) reported a move on open by schedule and did not "
+            + "move: its motor drew 21.8 W, which no working motor does.");
+        verify(tracker).unconfirmedAnnounced(BEDROOM);
+    }
+
+    //blind 82 on 2026-12-09 08:00:34: the same move with 122.33 W
+    @Test
+    void should_confirm_the_command_when_the_motor_worked() {
+        when(poll.readRoller(BEDROOM)).thenReturn(Mono.just(roller("open", 122.33, 30)));
+
+        StepVerifier.withVirtualTime(() -> confirmation.motor(BEDROOM, rollerOpen)).thenAwait(CHECK_AFTER).verifyComplete();
+
+        verify(tracker).motorChecked(BEDROOM, rollerOpen, MotorVerdict.WORKED);
+        verify(publisher, never()).publishAlert(anyString());
+        assertThat(log.list).filteredOn(event -> event.getLevel() == Level.WARN).isEmpty();
+    }
+
+    //a short move, or the limit switch ended a move to where the blind already was
+    @Test
+    void should_not_judge_a_roller_already_at_rest() {
+        when(poll.readRoller(BEDROOM)).thenReturn(Mono.just(roller("stop", 0.0, 0)));
+
+        StepVerifier.withVirtualTime(() -> confirmation.motor(BEDROOM, rollerOpen)).thenAwait(CHECK_AFTER).verifyComplete();
+
+        verify(tracker).motorChecked(BEDROOM, rollerOpen, MotorVerdict.NOT_JUDGED);
+        verify(publisher, never()).publishAlert(anyString());
+    }
+
+    @Test
+    void should_not_judge_a_roller_that_did_not_answer() {
+        when(poll.readRoller(BEDROOM)).thenReturn(Mono.error(new IllegalStateException("connection refused")));
+
+        StepVerifier.withVirtualTime(() -> confirmation.motor(BEDROOM, rollerOpen)).thenAwait(CHECK_AFTER).verifyComplete();
+
+        verify(tracker).motorChecked(BEDROOM, rollerOpen, MotorVerdict.NOT_JUDGED);
+        verify(publisher, never()).publishAlert(anyString());
+        assertThat(log.list).filteredOn(event -> event.getLevel() == Level.WARN)
+            .extracting(ILoggingEvent::getFormattedMessage)
+            .containsExactly("Blind 82 (Bedroom window main) reported the start of a move and did not answer the read of its "
+                + "motor, not judged: java.lang.IllegalStateException: connection refused");
+    }
+
+    //one alert a run: the next command whose motor does not work is a WARN only
+    @Test
+    void should_not_alert_again_in_a_run_already_announced() {
+        when(poll.readRoller(BEDROOM)).thenReturn(Mono.just(roller("close", 21.8, 70)));
+        when(tracker.motorChecked(BEDROOM, rollerOpen, MotorVerdict.NOT_WORKED)).thenReturn(new Unconfirmed(2, true));
+
+        StepVerifier.withVirtualTime(() -> confirmation.motor(BEDROOM, rollerOpen)).thenAwait(CHECK_AFTER).verifyComplete();
+
+        assertThat(log.list).filteredOn(event -> event.getLevel() == Level.WARN).hasSize(1);
+        verify(publisher, never()).publishAlert(anyString());
+    }
+
+    @Test
+    void should_not_alert_of_a_motor_while_the_blind_is_unreachable() {
+        when(poll.readRoller(BEDROOM)).thenReturn(Mono.just(roller("open", 21.8, 30)));
+        when(tracker.motorChecked(BEDROOM, rollerOpen, MotorVerdict.NOT_WORKED)).thenReturn(new Unconfirmed(1, false));
+        when(tracker.status(82)).thenReturn(Mono.just(BlindStatus.unknown().withReachable(false)));
+
+        StepVerifier.withVirtualTime(() -> confirmation.motor(BEDROOM, rollerOpen)).thenAwait(CHECK_AFTER).verifyComplete();
+
+        verify(publisher, never()).publishAlert(anyString());
+        verify(tracker, never()).unconfirmedAnnounced(any());
+    }
+
+    //a failed publish is tried with the next one
+    @Test
+    void should_not_mark_a_motor_alert_that_was_not_published_as_announced() {
+        when(poll.readRoller(BEDROOM)).thenReturn(Mono.just(roller("open", 21.8, 30)));
+        when(tracker.motorChecked(BEDROOM, rollerOpen, MotorVerdict.NOT_WORKED)).thenReturn(new Unconfirmed(1, false));
+        when(publisher.publishAlert(anyString())).thenReturn(Mono.error(new IllegalStateException("broker away")));
+
+        StepVerifier.withVirtualTime(() -> confirmation.motor(BEDROOM, rollerOpen)).thenAwait(CHECK_AFTER).verifyComplete();
+
+        verify(tracker, never()).unconfirmedAnnounced(any());
+    }
+
     @Test
     void should_name_every_kind_of_command_in_the_alert() {
         when(coverOpen.target()).thenReturn(CommandTarget.position(30));
         assertThat(MoveConfirmation.alertText(DOOR, coverOpen, 3)).contains("the last one, go to 30 by schedule");
         when(coverOpen.target()).thenReturn(CommandTarget.halt());
         assertThat(MoveConfirmation.alertText(DOOR, coverOpen, 3)).contains("the last one, stop by schedule");
+    }
+
+    private static RollerStatus roller(final String state, final Double power, final Integer position) {
+        return RollerStatus.builder().state(state).power(power).currentPos(position).positioning(true).build();
     }
 }
