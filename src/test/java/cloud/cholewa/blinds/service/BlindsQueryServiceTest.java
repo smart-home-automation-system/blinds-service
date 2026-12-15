@@ -14,6 +14,7 @@ import cloud.cholewa.blinds.model.WindowState;
 import cloud.cholewa.blinds.registry.BlindRegistry;
 import cloud.cholewa.blinds.state.BlindStatePoll;
 import cloud.cholewa.blinds.state.BlindStateTracker;
+import cloud.cholewa.blinds.state.BlindStateTracker.IssuedCommand;
 import cloud.cholewa.blinds.state.Gen1Action;
 import cloud.cholewa.blinds.service.schedule.SchedulePauseService;
 import cloud.cholewa.blinds.window.WindowSensors;
@@ -54,13 +55,15 @@ class BlindsQueryServiceTest {
     private final WindowSensors windowSensors = mock(WindowSensors.class);
     private final SchedulePauseService pauseService = mock(SchedulePauseService.class);
     private final BlindStatePoll poll = mock(BlindStatePoll.class);
+    private final MoveConfirmation moveConfirmation = mock(MoveConfirmation.class);
     private final BlindsQueryService service =
-        new BlindsQueryService(registry, tracker, windowSensors, pauseService, poll);
+        new BlindsQueryService(registry, tracker, windowSensors, pauseService, poll, moveConfirmation);
 
     @BeforeEach
     void setUp() {
         when(tracker.status(anyLong())).thenReturn(Mono.just(BlindStatus.unknown()));
         when(tracker.observe(any(), any())).thenReturn(Mono.empty());
+        when(tracker.observeStart(any(), any())).thenReturn(Mono.empty());
         when(windowSensors.stateOf(any())).thenReturn(WindowState.NO_SENSOR);
         when(pauseService.pausedAsLastKnown()).thenReturn(Mono.just(Map.of(53L, PAUSED_AT)));
     }
@@ -91,8 +94,10 @@ class BlindsQueryServiceTest {
 
         service.gen1Action(52, Gen1Action.CLOSE).as(StepVerifier::create).verifyComplete();
 
-        verify(tracker).observe(OFFICE_WINDOW, new BlindReading(BlindState.CLOSING, null, Direction.CLOSE, null));
+        verify(tracker).observeStart(OFFICE_WINDOW, new BlindReading(BlindState.CLOSING, null, Direction.CLOSE, null));
         verify(poll, never()).readGen1(any());
+        //no command of the service started it (a wall button): no motor to check
+        verify(moveConfirmation, never()).checkMotor(any(), any());
     }
 
     //HAS-255: where a stop left the roller is read from it a moment after the device has its answer
@@ -130,15 +135,19 @@ class BlindsQueryServiceTest {
             .verify();
 
         verify(tracker, never()).observe(any(), any());
+        verify(tracker, never()).observeStart(any(), any());
     }
 
-    //the device does not call again: a store that failed is logged, the state is known
+    //HAS-615: a start a command of the service asked for has its motor checked
     @Test
-    void should_accept_an_action_whose_store_failed() {
+    void should_check_the_motor_of_a_start_that_answers_a_command() {
+        final IssuedCommand issued = mock(IssuedCommand.class);
         when(registry.find(52)).thenReturn(Mono.just(OFFICE_WINDOW));
-        when(tracker.observe(any(), any())).thenReturn(Mono.error(new IllegalStateException("no connection")));
+        when(tracker.observeStart(any(), any())).thenReturn(Mono.just(issued));
 
         service.gen1Action(52, Gen1Action.OPEN).as(StepVerifier::create).verifyComplete();
+
+        verify(moveConfirmation).checkMotor(OFFICE_WINDOW, issued);
     }
 
     private static Blind blind(final long id, final RoomName room, final BlindBinding binding) {

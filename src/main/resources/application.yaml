@@ -150,6 +150,12 @@ blinds:
   monitor:
     offline-after: PT5M
     reminder-every: PT1H
+  # the motor of a Shelly Gen1 roller (HAS-615): its status is read this long after it reported the
+  # start of a move a command of this service asked for (1 to 10 s, a bare number is seconds), and a
+  # roller still moving below this power (5 to 100 W) did not work - 120-180 W measured working
+  motor:
+    check-after: PT3S
+    min-power: 50
 
 # what has no default in this document: a pod without one of them does not start (cholewa-commons,
 # checked before the first bean is created)

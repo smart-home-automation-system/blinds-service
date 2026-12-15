@@ -42,6 +42,7 @@ public class BlindsQueryService {
     private final WindowSensors windowSensors;
     private final SchedulePauseService schedulePauseService;
     private final BlindStatePoll blindStatePoll;
+    private final MoveConfirmation moveConfirmation;
 
     //every blind, by room in the order of the rooms of the SDK, each room's in the order of the registry
     public Mono<List<RoomBlinds>> all() {
@@ -78,7 +79,7 @@ public class BlindsQueryService {
             .flatMap(blind -> {
                 log.debug("Gen1 action {} of blind {} ({})", action, blind.id(), blind.name());
                 if (action != Gen1Action.STOP) {
-                    return observe(blind, action);
+                    return started(blind, action);
                 }
                 readAfterStop(blind);
                 return Mono.empty();
@@ -100,6 +101,14 @@ public class BlindsQueryService {
             .contextCapture()
             .subscribe(null, e -> log.error("The read of blind {} ({}) after its stop ended with an error",
                 blind.id(), blind.name(), e));
+    }
+
+    //A start of a move: a move a command of this service asked for has its motor checked (HAS-615) - apart
+    //from the answer to the device, as the read after a stop
+    private Mono<Void> started(final Blind blind, final Gen1Action action) {
+        return blindStateTracker.observeStart(blind, BlindReadings.ofGen1Action(action))
+            .doOnNext(command -> moveConfirmation.checkMotor(blind, command))
+            .then();
     }
 
     //the state is known once it is in memory; a store that failed is this service's trouble, not

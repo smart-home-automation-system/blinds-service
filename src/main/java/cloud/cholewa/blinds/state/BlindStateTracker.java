@@ -10,6 +10,7 @@ import cloud.cholewa.blinds.model.BlindStatus;
 import cloud.cholewa.blinds.model.CommandSource;
 import cloud.cholewa.blinds.model.CommandTarget;
 import cloud.cholewa.blinds.model.Direction;
+import cloud.cholewa.blinds.model.MotorVerdict;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Flux;
@@ -71,6 +72,9 @@ public class BlindStateTracker {
     //what the commands of every blind came to since the start (HAS-250), in memory only: a restart
     //knows of no command, and lastCommandConfirmed is left out of the reads until the next one
     private final Map<Long, Confirmations> confirmations = new ConcurrentHashMap<>();
+    //the command of every Gen1 roller whose start answered it and whose motor is still to be judged
+    //(HAS-615) - confirmed or not by motorChecked; a newer command of the blind drops it
+    private final Map<Long, IssuedCommand> motorChecks = new ConcurrentHashMap<>();
     private final Mono<Void> restored;
 
     public BlindStateTracker(final BlindStateRepository repository, final Clock clock) {
@@ -127,6 +131,7 @@ public class BlindStateTracker {
         if (replaced != null) {
             replaced.settle();
         }
+        motorChecks.remove(blind.id());
         return command;
     }
 
@@ -149,19 +154,51 @@ public class BlindStateTracker {
      *         was answered, replaced or waits for nothing
      */
     public Unconfirmed unconfirmed(final Blind blind, final IssuedCommand command) {
+        //a motor check that never came back (the call of the roller cancelled, the check ended in an error) is
+        //a motor not judged: the command was answered by its start (HAS-615, code review)
+        if (motorChecks.remove(blind.id(), command)) {
+            log.info("The motor check of blind {} ({}) never came back, the command is confirmed by its start",
+                blind.id(), blind.name());
+            confirmed(blind.id());
+            return Unconfirmed.NONE;
+        }
         //settled here too, so a command is reported once
         if (!command.awaitsConfirmation() || !command.settle()) {
             return Unconfirmed.NONE;
         }
-        final Confirmations after = confirmations.merge(blind.id(), new Confirmations(false, 1, false),
-            (before, unused) -> new Confirmations(false, before.unconfirmedInARow() + 1, before.announced()));
+        final Confirmations after = confirmations.merge(blind.id(), new Confirmations(false, 1, false, false),
+            (before, unused) -> new Confirmations(false, before.unconfirmedInARow() + 1, before.announced(), before.motorFailed()));
+        return new Unconfirmed(after.unconfirmedInARow(), after.announced());
+    }
+
+    /**
+     * The verdict of the motor check of a command {@link #observeStart} left to it (HAS-615). A motor that
+     * worked, or one that could not be judged, confirms the command. One that did not work leaves it
+     * unconfirmed - counted in the run of unconfirmed commands like a command nothing answered, the
+     * state left as the roller reports it - and the rest that ends that move does not end the run: only
+     * a confirmed command or a move no command started does (the owner, 2026-12-15). Nothing when a
+     * newer command took its place.
+     *
+     * @return the run of unconfirmed commands with this one; {@link Unconfirmed#NONE} when the motor
+     *         was not found failing or the command was replaced
+     */
+    public Unconfirmed motorChecked(final Blind blind, final IssuedCommand command, final MotorVerdict verdict) {
+        if (!motorChecks.remove(blind.id(), command)) {
+            return Unconfirmed.NONE;
+        }
+        if (verdict != MotorVerdict.NOT_WORKED) {
+            confirmed(blind.id());
+            return Unconfirmed.NONE;
+        }
+        final Confirmations after = confirmations.merge(blind.id(), new Confirmations(false, 1, false, true),
+            (before, unused) -> new Confirmations(false, before.unconfirmedInARow() + 1, before.announced(), true));
         return new Unconfirmed(after.unconfirmedInARow(), after.announced());
     }
 
     /** The household was told the blind leaves its commands unconfirmed: not again until one is confirmed. */
     public void unconfirmedAnnounced(final Blind blind) {
         confirmations.computeIfPresent(blind.id(),
-            (id, known) -> new Confirmations(known.lastConfirmed(), known.unconfirmedInARow(), true));
+            (id, known) -> new Confirmations(known.lastConfirmed(), known.unconfirmedInARow(), true, known.motorFailed()));
     }
 
     /**
@@ -175,15 +212,45 @@ public class BlindStateTracker {
     }
 
     private void confirmed(final long id) {
-        confirmations.put(id, new Confirmations(true, 0, false));
+        confirmations.put(id, new Confirmations(true, 0, false, false));
     }
 
-    //a blind that moves is no longer one that leaves its commands unanswered, whoever moved it
-    private void moved(final long id) {
-        confirmations.computeIfPresent(id, (key, known) -> known.lastConfirmed() ? known : new Confirmations(true, 0, false));
+    //a blind that moves is no longer one that leaves its commands unanswered, whoever moved it - but the
+    //rest that ends a move of a motor that did not work is no proof it works (HAS-615)
+    private void moved(final long id, final BlindState state) {
+        confirmations.computeIfPresent(id, (key, known) -> known.lastConfirmed() || known.motorFailed() && !state.moving()
+            ? known
+            : new Confirmations(true, 0, false, false));
     }
 
     public Mono<Void> observe(final Blind blind, final BlindReading reading) {
+        return merge(blind, reading, null);
+    }
+
+    /**
+     * A Gen1 roller reported the start of a move (HAS-615): merged as {@link #observe}, except that a move
+     * answering a command of this service does not confirm it yet - its motor is checked first, and
+     * {@link #motorChecked} decides. A state that could not be stored is logged here: the move is in
+     * memory, and its command is checked all the same.
+     *
+     * @return the command whose motor is to be checked; empty when the move answers none that waits
+     */
+    public Mono<IssuedCommand> observeStart(final Blind blind, final BlindReading reading) {
+        return Mono.defer(() -> started(blind, reading, new AtomicReference<>()));
+    }
+
+    private Mono<IssuedCommand> started(final Blind blind, final BlindReading reading, final AtomicReference<IssuedCommand> check) {
+        return merge(blind, reading, check)
+            .onErrorResume(e -> {
+                log.error("The state of blind {} ({}) could not be stored", blind.id(), blind.name(), e);
+                return Mono.empty();
+            })
+            .then(Mono.fromSupplier(check::get));
+    }
+
+    //check is where a start of a Gen1 roller that answers a command leaves that command for its motor
+    //check; null when the reading is not such a start
+    private Mono<Void> merge(final Blind blind, final BlindReading reading, final AtomicReference<IssuedCommand> check) {
         return restored.then(Mono.defer(() -> {
             //cut to what the column keeps: a restart must read back the same time
             final LocalDateTime now = LocalDateTime.now(clock).truncatedTo(ChronoUnit.MICROS);
@@ -202,19 +269,7 @@ public class BlindStateTracker {
                 return decision.get().status();
             });
 
-            //the change the command started, or a report of the blind where the command asks it to be -
-            //a movement the state already had (a blind moving that way before the command) included:
-            //nothing changed, and yet the command has its answer
-            if (command != null && (decision.get().commandUsed() || command.target().answeredBy(reading.state(), reading.position()))
-                && command.settle() && command.awaitsConfirmation()) {
-                confirmed(blind.id());
-            }
-            if (decision.get().commandUsed()) {
-                commands.remove(blind.id(), command);
-            }
-            if (decision.get().changed()) {
-                moved(blind.id());
-            }
+            settle(blind, reading, command, decision.get(), check);
             if (Boolean.FALSE.equals(before.get().reachable())) {
                 log.info("Blind {} ({}) is reachable again", blind.id(), blind.name());
             }
@@ -234,6 +289,38 @@ public class BlindStateTracker {
                     }))
                 .doFinally(signal -> done.tryEmitEmpty());
         }));
+    }
+
+    //What a merged reading means for the command of the blind and its run of unconfirmed commands. The change
+    //the command started, or a report of the blind where the command asks it to be - a movement the state already
+    //had (a blind moving that way before the command) included: nothing changed, and yet the command has its answer.
+    //A start of a Gen1 roller that answers it is left to the motor check (HAS-615) and not taken for a move
+    private void settle(
+        final Blind blind,
+        final BlindReading reading,
+        final IssuedCommand command,
+        final Decision decision,
+        final AtomicReference<IssuedCommand> check
+    ) {
+        final boolean answered = command != null
+            && (decision.commandUsed() || command.target().answeredBy(reading.state(), reading.position()))
+            && command.settle() && command.awaitsConfirmation();
+        if (answered && check != null && motorToCheck(blind, reading, command)) {
+            motorChecks.put(blind.id(), command);
+            check.set(command);
+        } else if (answered) {
+            confirmed(blind.id());
+        }
+        if (decision.commandUsed()) {
+            commands.remove(blind.id(), command);
+        }
+        if (decision.changed() && (check == null || check.get() == null)) {
+            moved(blind.id(), decision.status().state());
+        }
+    }
+
+    private static boolean motorToCheck(final Blind blind, final BlindReading reading, final IssuedCommand command) {
+        return reading.state().moving() && blind.binding() instanceof BlindBinding.ShellyGen1 && !command.target().stop();
     }
 
     /** Reachability alone, without a state: the MQTT last will of a device, a poll that failed. */
@@ -407,7 +494,8 @@ public class BlindStateTracker {
         }
     }
 
-    private record Confirmations(boolean lastConfirmed, int unconfirmedInARow, boolean announced) {
+    //motorFailed: the last command was left unconfirmed by a motor that did not work (HAS-615)
+    private record Confirmations(boolean lastConfirmed, int unconfirmedInARow, boolean announced, boolean motorFailed) {
     }
 
     /** A command as it was sent; the same object is asked about later, so a newer one is told apart. */
