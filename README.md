@@ -11,7 +11,7 @@
 
 ![GitHub top language](https://img.shields.io/github/languages/top/smart-home-automation-system/blinds-service?style=plastic)
 ![Java](https://img.shields.io/badge/java-21-yellow?style=plastic)
-![SpringBoot](https://img.shields.io/badge/SpringBoot-4.1.3-blue?style=plastic)
+![SpringBoot](https://img.shields.io/badge/SpringBoot-4.2.0-blue?style=plastic)
 [![Coverage](https://sonarcloud.io/api/project_badges/measure?project=smart-home-automation-system_blinds-service&metric=coverage)](https://sonarcloud.io/summary/new_code?id=smart-home-automation-system_blinds-service)
 [![Lines of Code](https://sonarcloud.io/api/project_badges/measure?project=smart-home-automation-system_blinds-service&metric=ncloc)](https://sonarcloud.io/summary/new_code?id=smart-home-automation-system_blinds-service)
 
@@ -82,6 +82,17 @@ Everything is non-blocking (Spring WebFlux / Reactor):
   reads until a command is confirmed or the blind is reported to move, the state left as it was.
   **The third unconfirmed command in a row is an alert**, once, and not for a blind that does not
   answer at all - the availability monitor tells of that one.
+- **The motor of a Gen1 roller is checked** (HAS-615): a Gen1 roller counts its position from time,
+  so it reports a move whether its motor works or not (on 2026-12-15 Bedroom window main reported its
+  morning move at 21.8 W and never moved). When a roller reports the start of a move that answers a
+  command of this service, its `/status` is read once `blinds.motor.check-after` (3 s) later; still
+  moving below `blinds.motor.min-power` (50 W - a working motor draws 120-180 W) is a motor that did
+  not work: a WARN with the power, `lastCommandConfirmed: false` (counted in the run of unconfirmed
+  commands; the rest that ends that move does not end the run - a confirmed command or a move no
+  command started does), the position stored as the roller reports it, and an **alert on the first
+  such move of a run** - none while the blind is unreachable. A roller already at rest, a read that
+  failed, a power not reported and a move no command started (a wall button) are not judged; the
+  command is then confirmed by its start as before. Nothing is retried.
 - **Availability monitor** (HAS-250): every minute, the Shelly blinds. One unreachable for
   `blinds.monitor.offline-after` (5 min) - a Gen1 roller whose poll fails, a Gen2+ cover that
   left the broker - is an alert, reminded every `blinds.monitor.reminder-every` (1 h), with an
@@ -123,7 +134,8 @@ Everything is non-blocking (Spring WebFlux / Reactor):
   registry lists another set of sensors, never on an empty answer.
 - **Notifications** go to the `notification` exchange of the virtual host `/notification`
   over a second connection (`NotificationPublisher` of `cholewa-commons`), named
-  `<pod>/notification`: the alerts of the availability monitor and of the unconfirmed commands.
+  `<pod>/notification`: the alerts of the availability monitor, of the unconfirmed commands and of a
+  motor that did not work.
 - **Clients** of `database-service` (the device registry), `weather-service` and
   `amx-service`, each a `WebClient` over k8s DNS with its own connect and response timeouts
   (`internal.service.*`).
@@ -148,6 +160,9 @@ Everything is non-blocking (Spring WebFlux / Reactor):
   `weather-service` 6010, `amx-service` 6001.
 - `blinds.eaton.confirm-after` (default `PT5S`, 1 to 60 s, a bare number is seconds): how long
   the start of an Eaton movement is waited for before the actuator is asked for its status.
+- `blinds.motor.check-after` (default `PT3S`, 1 to 10 s, a bare number is seconds) and
+  `blinds.motor.min-power` (default `50`, 5 to 100 W): when the motor of a Gen1 roller is read after
+  the start of a commanded move, and the least power of a motor that works.
 - `blinds.monitor.offline-after` (default `PT5M`, 2 min to 2 h) and `blinds.monitor.reminder-every`
   (default `PT1H`, 15 min to 24 h), a bare number is minutes: when an unreachable Shelly blind is
   announced, and how often while it lasts.

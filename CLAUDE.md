@@ -24,10 +24,11 @@ review - the owner had Claude implement the blinds epic (HAS-242) and the stored
   `database-service` (device registry), `weather-service` and `amx-service` over k8s DNS
   (`internal.service.*`). The command endpoints (`/home/blinds/...`, README) are not routed by
   `api-gateway-service` yet (HAS-251); the dashboard will branch on their codes.
-- Uses libraries: `cholewa-commons` 1.14.0 (since HAS-420, no-op bumps from 1.11.0; pool, error contract, connection names, Logbook in the reactive chain,
+- Uses libraries: `cholewa-commons` 2.0.0 (since HAS-615 with Boot 4.2.0 - `spring-boot-starter-rabbitmq`, the host and
+  port of `NotificationRabbitConfig` from `RabbitConnectionDetails`; pool, error contract, connection names, Logbook in the reactive chain,
   the scheduler pool and `ScheduledPass`,
-  `NotificationPublisher`, `cholewa.required-properties`), `smart-home-sdk` 1.24.0 (since HAS-466, a no-op bump - the registry is read by `?kind=`; `SmartDevice` of
-  the registry, `CalendarDay` / `DayType` of the calendar), `shelly-client` 2.7.0
+  `NotificationPublisher`, `cholewa.required-properties`), `smart-home-sdk` 1.31.0 (since HAS-615, a no-op bump - the registry is read by `?kind=`; `SmartDevice` of
+  the registry, `CalendarDay` / `DayType` of the calendar), `shelly-client` 2.9.0
   (`ShellyGen1Client`, `ShellyRpcClient`); `commons-suncalc` for the times of the sun.
 - Reads from other services for the engine: `GET /home/calendar/days` of `database-service`
   (once a day), `GET /home/weather/current` of `weather-service` (every minute) - the names
@@ -142,6 +143,24 @@ review - the owner had Claude implement the blinds epic (HAS-242) and the stored
   - The third unconfirmed command in a row is an **alert**, once a run (`unconfirmedAnnounced`
     after the broker took it - a failed publish is tried with the next one); none while the blind
     is unreachable - the availability monitor speaks for it. No info when it ends.
+- **The motor of a Gen1 roller** (HAS-615): a Gen1 roller counts its position from time and reports a move whether its
+  motor works or not (blind 82, 2026-12-15 08:00:28: `open`, `current_pos` 30, `power` 21.8 against 122.33 on 2026-12-09;
+  two weeks of Loki: every other move 120-180 W).
+  - `BlindsQueryService.started` hands an `open` / `close` action to `BlindStateTracker.observeStart`: a start that
+    answers a command waiting for its answer **does not confirm it** and is not taken for a move (`moved`); the command
+    goes to `motorChecks` and is answered back, and `MoveConfirmation.checkMotor` reads `/status` once
+    `blinds.motor.check-after` later (`MotorProperties`, PT3S, 1-10 s, seconds) through `BlindStatePoll.readRoller`, which
+    also applies the reading (the position as it comes) - a detached chain with `.contextCapture()` and an error consumer,
+    like `readAfterStop`. Only the action starts it: a start first seen by the poll is confirmed as before.
+  - `MotorVerdict.of` is pure (`MotorVerdictTest`): still `open` / `close` below `blinds.motor.min-power` (50 W, 5-100)
+    is `NOT_WORKED`; at rest, no power or a failed read is `NOT_JUDGED` - confirmed like `WORKED`.
+  - `motorChecked`: `NOT_WORKED` counts in the run of unconfirmed commands with `motorFailed`, and **a rest that ends that
+    move does not end the run** (owner, 2026-12-15) - only a confirmed command or a start no command asked for does; so
+    the next command whose motor fails is the same run. A WARN with the power; an **alert on the first such move of a run**
+    (`!announced`, the shape of the unconfirmed alert, none while unreachable). A newer command drops the check of the
+    older one (`commanded`); a check that never came back (the call of the roller cancelled, the check ended in an error)
+    is taken as not judged at the end of the command window (`unconfirmed`, code review). The schedule run stays `moved`;
+    nothing is retried.
 - **The availability monitor** (HAS-250), package `monitor`, the shape of light-service's
   (HAS-264): every minute (from 2 min after the start, only once the registry was read) the
   Shelly blinds by the reachability of `BlindStateTracker` - a failed Gen1 poll, the MQTT last will
