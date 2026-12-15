@@ -269,27 +269,7 @@ public class BlindStateTracker {
                 return decision.get().status();
             });
 
-            //the change the command started, or a report of the blind where the command asks it to be -
-            //a movement the state already had (a blind moving that way before the command) included:
-            //nothing changed, and yet the command has its answer
-            final boolean motorToCheck = check != null && command != null && reading.state().moving()
-                && blind.binding() instanceof BlindBinding.ShellyGen1 && !command.target().stop();
-            if (command != null && (decision.get().commandUsed() || command.target().answeredBy(reading.state(), reading.position()))
-                && command.settle() && command.awaitsConfirmation()) {
-                if (motorToCheck) {
-                    motorChecks.put(blind.id(), command);
-                    check.set(command);
-                } else {
-                    confirmed(blind.id());
-                }
-            }
-            if (decision.get().commandUsed()) {
-                commands.remove(blind.id(), command);
-            }
-            //the start its command waits for is judged by the motor check, not taken for a move
-            if (decision.get().changed() && (check == null || check.get() == null)) {
-                moved(blind.id(), decision.get().status().state());
-            }
+            settle(blind, reading, command, decision.get(), check);
             if (Boolean.FALSE.equals(before.get().reachable())) {
                 log.info("Blind {} ({}) is reachable again", blind.id(), blind.name());
             }
@@ -309,6 +289,38 @@ public class BlindStateTracker {
                     }))
                 .doFinally(signal -> done.tryEmitEmpty());
         }));
+    }
+
+    //What a merged reading means for the command of the blind and its run of unconfirmed commands. The change
+    //the command started, or a report of the blind where the command asks it to be - a movement the state already
+    //had (a blind moving that way before the command) included: nothing changed, and yet the command has its answer.
+    //A start of a Gen1 roller that answers it is left to the motor check (HAS-615) and not taken for a move
+    private void settle(
+        final Blind blind,
+        final BlindReading reading,
+        final IssuedCommand command,
+        final Decision decision,
+        final AtomicReference<IssuedCommand> check
+    ) {
+        final boolean answered = command != null
+            && (decision.commandUsed() || command.target().answeredBy(reading.state(), reading.position()))
+            && command.settle() && command.awaitsConfirmation();
+        if (answered && check != null && motorToCheck(blind, reading, command)) {
+            motorChecks.put(blind.id(), command);
+            check.set(command);
+        } else if (answered) {
+            confirmed(blind.id());
+        }
+        if (decision.commandUsed()) {
+            commands.remove(blind.id(), command);
+        }
+        if (decision.changed() && (check == null || check.get() == null)) {
+            moved(blind.id(), decision.status().state());
+        }
+    }
+
+    private static boolean motorToCheck(final Blind blind, final BlindReading reading, final IssuedCommand command) {
+        return reading.state().moving() && blind.binding() instanceof BlindBinding.ShellyGen1 && !command.target().stop();
     }
 
     /** Reachability alone, without a state: the MQTT last will of a device, a poll that failed. */
